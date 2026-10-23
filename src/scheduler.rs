@@ -140,7 +140,7 @@ async fn send_weekly_report_if_due(bot: &Bot, cfg: &Config, store: &Arc<Store>, 
             return;
         }
     };
-    let report = format!("Недельный отчёт\n{}", crate::week(store));
+    let report = crate::fit_message(format!("Недельный отчёт\n{}", crate::week(store)));
     debug!(owner, "sending weekly report");
     if let Err(e) = bot.send_message(ChatId(owner), report).await {
         error!("failed to send weekly report: {e}");

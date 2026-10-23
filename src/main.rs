@@ -94,7 +94,7 @@ async fn on_command(
         Command::Schedule => scheduler::describe(&cfg),
         Command::Week => week(&store),
     };
-    bot.send_message(msg.chat.id, reply).await?;
+    bot.send_message(msg.chat.id, fit_message(reply)).await?;
     Ok(())
 }
 
@@ -147,6 +147,27 @@ fn today(store: &Store) -> String {
             .join("\n"),
         Err(e) => format!("Ошибка чтения: {e}"),
     }
+}
+
+/// Telegram rejects messages over 4096 UTF-16 code units; cuts at a line boundary.
+fn fit_message(text: String) -> String {
+    const MAX_LEN: usize = 4096;
+    const SUFFIX: &str = "\n… обрезано";
+    if text.encode_utf16().count() <= MAX_LEN {
+        return text;
+    }
+    let budget = MAX_LEN - SUFFIX.encode_utf16().count();
+    let mut len = 0;
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        len += c.len_utf16();
+        if len > budget {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    let cut = text[..end].rfind('\n').unwrap_or(end);
+    format!("{}{SUFFIX}", &text[..cut])
 }
 
 fn week(store: &Store) -> String {
