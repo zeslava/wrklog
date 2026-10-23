@@ -4,7 +4,7 @@ mod store;
 
 use std::sync::Arc;
 
-use chrono::Local;
+use chrono::{Datelike, Local, TimeDelta};
 use teloxide::prelude::*;
 use teloxide::utils::command::BotCommands;
 use tracing::{debug, error, info};
@@ -22,6 +22,8 @@ enum Command {
     Today,
     #[command(description = "расписание опросов")]
     Schedule,
+    #[command(description = "записи за неделю")]
+    Week,
 }
 
 fn help() -> String {
@@ -90,6 +92,7 @@ async fn on_command(
         Command::Start => format!("Привязан к этому чату.\n{}", help()),
         Command::Today => today(&store),
         Command::Schedule => scheduler::describe(&cfg),
+        Command::Week => week(&store),
     };
     bot.send_message(msg.chat.id, reply).await?;
     Ok(())
@@ -140,6 +143,21 @@ fn today(store: &Store) -> String {
         Ok(entries) => entries
             .iter()
             .map(|(ts, text)| format!("{} — {text}", &ts[11..16]))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => format!("Ошибка чтения: {e}"),
+    }
+}
+
+fn week(store: &Store) -> String {
+    let now = Local::now();
+    let monday = now - TimeDelta::days(now.weekday() as i64);
+    let start = monday.format("%Y-%m-%d 00:00:00").to_string();
+    match store.since(&start) {
+        Ok(entries) if entries.is_empty() => "За неделю записей нет".to_string(),
+        Ok(entries) => entries
+            .iter()
+            .map(|(ts, text)| format!("{} — {text}", &ts[..19]))
             .collect::<Vec<_>>()
             .join("\n"),
         Err(e) => format!("Ошибка чтения: {e}"),

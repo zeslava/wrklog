@@ -8,6 +8,8 @@ pub struct Config {
     pub work_start: u32,
     pub work_end: u32,
     pub interval_hours: u32,
+    pub weekly_delay_hours: u32,
+    pub weekly_quiet_minutes: u32,
 }
 
 impl Config {
@@ -17,6 +19,8 @@ impl Config {
             work_start: var_or("WORK_START", 10)?,
             work_end: var_or("WORK_END", 19)?,
             interval_hours: var_or("INTERVAL_HOURS", 2)?.max(1),
+            weekly_delay_hours: var_or("WEEKLY_DELAY_HOURS", 3)?.max(1),
+            weekly_quiet_minutes: var_or("WEEKLY_QUIET_MINUTES", 15)?,
         })
     }
 }

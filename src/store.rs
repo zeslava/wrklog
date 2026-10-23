@@ -24,7 +24,7 @@ impl Store {
                 chat_id INTEGER NOT NULL
             );",
         )?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let mut version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
             // DBs created before msg_id existed already have `entries` without the column.
             let has_msg_id: i64 = conn.query_row(
@@ -36,6 +36,18 @@ impl Store {
                 conn.execute_batch("ALTER TABLE entries ADD COLUMN msg_id INTEGER")?;
             }
             conn.execute_batch("PRAGMA user_version = 1")?;
+            version = 1;
+        }
+        if version == 1 {
+            // `week` is the Monday of the week; `summary` is reserved for AI analysis.
+            conn.execute_batch(
+                "CREATE TABLE weekly_reports (
+                    week    TEXT PRIMARY KEY,
+                    sent_at TEXT NOT NULL,
+                    summary TEXT
+                );
+                PRAGMA user_version = 2;",
+            )?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -88,5 +100,33 @@ impl Store {
             .query_map(params![ts], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         Ok(rows)
+    }
+
+    pub fn last_ts_since(&self, ts: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let value = conn.query_row(
+            "SELECT MAX(ts) FROM entries WHERE ts >= ?1",
+            params![ts],
+            |r| r.get(0),
+        )?;
+        Ok(value)
+    }
+
+    pub fn weekly_sent(&self, week: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sent = conn
+            .query_row("SELECT 1 FROM weekly_reports WHERE week = ?1", params![week], |_| Ok(()))
+            .optional()?
+            .is_some();
+        Ok(sent)
+    }
+
+    pub fn mark_weekly_sent(&self, week: &str, sent_at: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO weekly_reports (week, sent_at) VALUES (?1, ?2)",
+            params![week, sent_at],
+        )?;
+        Ok(())
     }
 }
