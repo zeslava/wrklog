@@ -49,6 +49,16 @@ impl Store {
                 PRAGMA user_version = 2;",
             )?;
         }
+        if version == 2 {
+            // `until` is the inclusive pause end date, `ГГГГ-ММ-ДД` (date only).
+            conn.execute_batch(
+                "CREATE TABLE pause (
+                    id    INTEGER PRIMARY KEY CHECK (id = 1),
+                    until TEXT NOT NULL
+                );
+                PRAGMA user_version = 3;",
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -128,5 +138,29 @@ impl Store {
             params![week, sent_at],
         )?;
         Ok(())
+    }
+
+    /// Sets the pause until `until` (date-only `ГГГГ-ММ-ДД`, inclusive).
+    pub fn set_pause(&self, until: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO pause (id, until) VALUES (1, ?1)",
+            params![until],
+        )?;
+        Ok(())
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM pause WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    pub fn paused_until(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let until = conn
+            .query_row("SELECT until FROM pause WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(until)
     }
 }
