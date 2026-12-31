@@ -48,6 +48,7 @@ impl Store {
                 );
                 PRAGMA user_version = 2;",
             )?;
+            version = 2;
         }
         if version == 2 {
             // `until` is the inclusive pause end date, `ГГГГ-ММ-ДД` (date only).
