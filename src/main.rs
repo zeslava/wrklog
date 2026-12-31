@@ -2,7 +2,9 @@ mod config;
 mod scheduler;
 mod store;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use chrono::{Datelike, Local, NaiveDate, TimeDelta};
 use teloxide::payloads::{AnswerCallbackQuery, AnswerCallbackQuerySetters};
@@ -37,6 +39,43 @@ enum Command {
 const CONFIRM_TTL_SECS: i64 = 5 * 60;
 /// После этого срока пауза считается долгой и требует подтверждения кнопками.
 const LONG_PAUSE_DAYS: i64 = 30;
+
+/// Чаты, где `/pause` без аргумента ждёт дату следующим сообщением (TTL — 5 минут).
+/// Состояние намеренно в памяти: рестарт = просто повторить `/pause`.
+static PENDING_PAUSE: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+
+fn pending_set(chat_id: i64) {
+    PENDING_PAUSE
+        .get_or_init(Default::default)
+        .lock()
+        .expect("pending mutex poisoned")
+        .insert(chat_id, Instant::now());
+}
+
+/// Снимает и возвращает флаг ожидания даты; просроченный флаг молча сбрасывает.
+fn pending_take(chat_id: i64) -> bool {
+    let mut map = PENDING_PAUSE
+        .get_or_init(Default::default)
+        .lock()
+        .expect("pending mutex poisoned");
+    match map.get(&chat_id) {
+        Some(since) if since.elapsed().as_secs() < CONFIRM_TTL_SECS as u64 => {
+            map.remove(&chat_id);
+            true
+        }
+        Some(_) => {
+            map.remove(&chat_id);
+            false
+        }
+        None => false,
+    }
+}
+
+fn pending_clear(chat_id: i64) {
+    if let Some(map) = PENDING_PAUSE.get() {
+        map.lock().expect("pending mutex poisoned").remove(&chat_id);
+    }
+}
 
 fn help() -> String {
     Command::descriptions().to_string()
@@ -103,7 +142,28 @@ async fn on_command(
     }
     // `/pause` может отвечать inline-клавиатурой — отдельный путь отправки.
     if let Command::Pause = cmd {
-        let (text, markup) = pause_action(&store, msg.text().unwrap_or_default());
+        let arg = msg
+            .text()
+            .unwrap_or_default()
+            .split_once(' ')
+            .map_or("", |(_, rest)| rest.trim());
+        let (text, markup) = if arg.is_empty() {
+            // Тап по подсказке отправляет `/pause` сразу — ждём дату следующим
+            // сообщением; не-дата запишется как работа (см. on_message).
+            pending_set(msg.chat.id.0);
+            (
+                "Введите дату паузы: ДД.ММ или ГГГГ-ММ-ДД (до даты включительно).\nНераспознанное сообщение отменит простановку.".to_string(),
+                None,
+            )
+        } else {
+            match parse_pause_date(arg) {
+                Some(date) => pause_for_date(&store, date),
+                None => (
+                    "Не понял дату. Формат: ДД.ММ или ГГГГ-ММ-ДД".to_string(),
+                    None,
+                ),
+            }
+        };
         let mut req = bot.send_message(msg.chat.id, text);
         if let Some(markup) = markup {
             req = req.reply_markup(markup);
@@ -122,14 +182,17 @@ async fn on_command(
             }
         },
         Command::Week => week(&store),
-        Command::Resume => match store.paused_until() {
-            Err(e) => format!("Ошибка чтения паузы: {e}"),
-            Ok(None) => "Пауза не активна".to_string(),
-            Ok(Some(_)) => match store.resume() {
-                Ok(()) => "Пауза снята".to_string(),
-                Err(e) => format!("Ошибка снятия паузы: {e}"),
-            },
-        },
+        Command::Resume => {
+            pending_clear(msg.chat.id.0);
+            match store.paused_until() {
+                Err(e) => format!("Ошибка чтения паузы: {e}"),
+                Ok(None) => "Пауза не активна".to_string(),
+                Ok(Some(_)) => match store.resume() {
+                    Ok(()) => "Пауза снята".to_string(),
+                    Err(e) => format!("Ошибка снятия паузы: {e}"),
+                },
+            }
+        }
         Command::Pause => unreachable!(),
     };
     bot.send_message(msg.chat.id, fit_message(reply)).await?;
@@ -163,17 +226,9 @@ fn parse_pause_date(arg: &str) -> Option<NaiveDate> {
     }
 }
 
-/// `/pause`: короткая пауза (≤ 30 дней) ставится сразу, длинная — только после
+/// Пауза до `date`: короткая (≤ 30 дней) ставится сразу, длинная — только после
 /// подтверждения кнопками (бессостоятельно: срок и дата зашиты в callback-data).
-fn pause_action(store: &Store, text: &str) -> (String, Option<InlineKeyboardMarkup>) {
-    const HINT: &str = "Формат: /pause ДД.ММ (или ГГГГ-ММ-ДД) — пауза до даты включительно";
-    let arg = text.split_once(' ').map_or("", |(_, rest)| rest.trim());
-    if arg.is_empty() {
-        return (HINT.to_string(), None);
-    }
-    let Some(date) = parse_pause_date(arg) else {
-        return (format!("Не понял дату. {HINT}"), None);
-    };
+fn pause_for_date(store: &Store, date: NaiveDate) -> (String, Option<InlineKeyboardMarkup>) {
     let days = (date - Local::now().date_naive()).num_days();
     let pretty = date.format("%d.%m.%Y").to_string();
     if days > LONG_PAUSE_DAYS {
@@ -267,7 +322,7 @@ async fn on_callback(bot: Bot, query: CallbackQuery, store: Arc<Store>) -> Respo
             ),
             Err(e) => format!("Ошибка установки паузы: {e}"),
         },
-        None => "Пауза отменена".to_string(),
+        None => "Подтверждение отменено".to_string(),
     };
     if let Err(e) = JsonRequest::new(bot.clone(), answer(None, false))
         .send()
@@ -297,6 +352,23 @@ async fn on_message(bot: Bot, msg: Message, store: Arc<Store>) -> ResponseResult
 
     let reply = if text.starts_with('/') {
         help()
+    } else if pending_take(msg.chat.id.0) {
+        // Ждали дату после `/pause`: дата ставит паузу; не-дата отменяет
+        // простановку (записью НЕ считается) и просит повторить.
+        match parse_pause_date(text) {
+            Some(date) => {
+                let (reply, markup) = pause_for_date(&store, date);
+                let mut req = bot.send_message(msg.chat.id, reply);
+                if let Some(markup) = markup {
+                    req = req.reply_markup(markup);
+                }
+                req.await?;
+                return Ok(());
+            }
+            None => {
+                "Не понял дату — простановка паузы отменена. Повторите: /pause".to_string()
+            }
+        }
     } else {
         match store.add(&Local::now().format(TS_FORMAT).to_string(), text, msg.id.0) {
             Ok(()) => "✓".to_string(),
@@ -407,5 +479,39 @@ mod tests {
         assert!(parse_pause_date("чепуха").is_none());
         assert!(parse_pause_date("32.13").is_none());
         assert!(parse_pause_date("2026-13-01").is_none());
+    }
+
+    #[test]
+    fn pause_for_date_short_sets_immediately() {
+        let store = Store::open(":memory:").unwrap();
+        let date = Local::now().date_naive() + TimeDelta::days(10);
+        let (text, markup) = pause_for_date(&store, date);
+        assert!(markup.is_none(), "короткая пауза — без кнопок");
+        assert!(text.contains("Пауза до"), "{text}");
+        assert_eq!(
+            store.paused_until().unwrap(),
+            Some(date.format("%Y-%m-%d").to_string())
+        );
+    }
+
+    #[test]
+    fn pause_for_date_long_asks_confirmation() {
+        let store = Store::open(":memory:").unwrap();
+        let date = Local::now().date_naive() + TimeDelta::days(60);
+        let (text, markup) = pause_for_date(&store, date);
+        assert!(markup.is_some(), "длинная пауза — кнопки подтверждения");
+        assert!(text.contains("Подтвердите"), "{text}");
+        assert!(store.paused_until().unwrap().is_none(), "без подтверждения пауза не ставится");
+    }
+
+    #[test]
+    fn pending_flag_take_once() {
+        let chat = -999_001;
+        pending_clear(chat);
+        assert!(!pending_take(chat), "без /pause ожидания нет");
+        pending_set(chat);
+        assert!(pending_take(chat), "первое сообщение забирает флаг");
+        assert!(!pending_take(chat), "повторно флаг не активен");
+        pending_clear(chat);
     }
 }
